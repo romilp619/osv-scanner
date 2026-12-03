@@ -137,8 +137,12 @@ func getPlugins(
 	plugins = removeNetworkPluginsWhenOffline(plugins, actions)
 
 	// Append the pre-matching filter annotator so it always runs.
-	filterAnnotator := filter.NewAnnotator(configManager, isContainerScan, actions.ShowAllPackages)
+	// Versionless packages are kept only for transitive enrichers that are actually enabled,
+	// so --no-resolve and --offline still drop them.
+	resolverPlugins := filter.TransitiveResolverPlugins(plugins)
+	filterAnnotator := filter.NewAnnotator(configManager, isContainerScan, actions.ShowAllPackages, resolverPlugins)
 	plugins = append(plugins, filterAnnotator)
+	plugins = filter.WrapTransitiveEnrichers(plugins, filterAnnotator)
 
 	configurePlugins(plugins, accessors, actions)
 

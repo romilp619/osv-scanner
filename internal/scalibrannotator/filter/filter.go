@@ -1,5 +1,10 @@
 // Package filter provides an annotator that filters out unscannable, non-container-relevant,
 // or ignored packages from the scan results before matching begins.
+//
+// Versionless packages that an enabled transitive dependency enricher resolves — unpinned and
+// compound requirements.txt entries, and Maven dependencies that inherit a parent version — stay
+// in the inventory until that enricher runs. Packages it leaves versionless are removed afterwards
+// so an empty version is not treated as a match.
 package filter
 
 import (
@@ -7,10 +12,12 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	scalibr "github.com/google/osv-scalibr"
 	"github.com/google/osv-scalibr/annotator"
+	"github.com/google/osv-scalibr/enricher"
 	"github.com/google/osv-scalibr/enricher/vulnmatch/osvutil"
 	"github.com/google/osv-scalibr/extractor"
 	"github.com/google/osv-scalibr/extractor/filesystem/language/golang/gomod"
@@ -28,6 +35,10 @@ const (
 	Name = "osv-scanner/filter"
 	// Version is the version of this annotator.
 	Version = 0
+
+	transitiveEnricherPrefix = "transitivedependency/"
+	// fullCommitLength is the SHA length the OSV API accepts. Shorter commits stay unscannable.
+	fullCommitLength = 40
 )
 
 // Annotator implements annotator.Annotator to filter packages.
@@ -36,6 +47,7 @@ type Annotator struct {
 	configManager           *config.Manager
 	isContainerScan         bool
 	showAllPackages         bool
+	resolverPlugins         map[string]struct{}
 	filteredPackages        []*extractor.Package
 	preFilteredPackageCount int
 }
@@ -43,11 +55,14 @@ type Annotator struct {
 var _ annotator.Annotator = (*Annotator)(nil)
 
 // NewAnnotator returns a new Annotator.
-func NewAnnotator(configManager *config.Manager, isContainerScan bool, showAllPackages bool) *Annotator {
+// resolverPlugins is the set of extractor plugin names whose versionless packages an enabled
+// transitive enricher will resolve. Nil leaves every versionless package unscannable.
+func NewAnnotator(configManager *config.Manager, isContainerScan bool, showAllPackages bool, resolverPlugins map[string]struct{}) *Annotator {
 	return &Annotator{
 		configManager:   configManager,
 		isContainerScan: isContainerScan,
 		showAllPackages: showAllPackages,
+		resolverPlugins: resolverPlugins,
 	}
 }
 
@@ -102,7 +117,7 @@ func (a *Annotator) Annotate(_ context.Context, _ *annotator.ScanInput, results 
 			isScannable = true
 		}
 
-		if !isScannable {
+		if !isScannable && !a.deferredForResolution(psr) {
 			unscannableCount++
 			if a.showAllPackages {
 				filteredPsr = append(filteredPsr, psr)
@@ -123,7 +138,7 @@ func (a *Annotator) Annotate(_ context.Context, _ *annotator.ScanInput, results 
 		}
 
 		// Short commit hashes warning
-		if parsedPkg.Commit != "" && len(parsedPkg.Commit) < 40 {
+		if parsedPkg.Commit != "" && len(parsedPkg.Commit) < fullCommitLength {
 			warnings = append(warnings, fmt.Sprintf("Skipping %s: short commit hash %q cannot be queried; OSV API requires a full 40-character SHA.", parsedPkg.Name, parsedPkg.Commit))
 			unscannableCount++
 			if a.showAllPackages {
@@ -210,6 +225,136 @@ func (a *Annotator) Annotate(_ context.Context, _ *annotator.ScanInput, results 
 
 func isGoStdlib(pkg osvutil.NormalizedPackage) bool {
 	return pkg.Name == "stdlib" && pkg.Ecosystem.Ecosystem == osvconstants.EcosystemGo
+}
+
+// deferredForResolution reports whether an enabled transitive enricher needs this versionless
+// package in order to resolve it. Packages with a commit are matched on that commit instead.
+func (a *Annotator) deferredForResolution(pkg *extractor.Package) bool {
+	if a == nil || pkg == nil || pkg.Version != "" || pkg.Name == "" || len(a.resolverPlugins) == 0 {
+		return false
+	}
+	if pkg.SourceCode != nil && pkg.SourceCode.Commit != "" {
+		return false
+	}
+
+	return pluginsOverlap(pkg.Plugins, a.resolverPlugins)
+}
+
+// TransitiveResolverPlugins returns extractor plugin names required by enabled transitive
+// dependency enrichers. Versionless packages from those extractors are resolved later.
+func TransitiveResolverPlugins(plugins []plugin.Plugin) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, p := range plugins {
+		en, ok := p.(enricher.Enricher)
+		if !ok || !strings.HasPrefix(en.Name(), transitiveEnricherPrefix) {
+			continue
+		}
+		for _, req := range en.RequiredPlugins() {
+			if req != "" {
+				names[req] = struct{}{}
+			}
+		}
+	}
+
+	return names
+}
+
+// transitiveEnricher lets a transitive dependency enricher resolve versionless packages, then
+// removes any it left unresolved so vulnerability matching does not see an empty version.
+type transitiveEnricher struct {
+	enricher.Enricher
+
+	annotator *Annotator
+}
+
+func (e transitiveEnricher) Enrich(ctx context.Context, input *enricher.ScanInput, inv *inventory.Inventory) error {
+	err := e.Enricher.Enrich(ctx, input, inv)
+	e.annotator.DropUnresolved(inv, e.RequiredPlugins())
+
+	return err
+}
+
+// WrapTransitiveEnrichers wraps enabled transitive dependency enrichers so packages they do not
+// resolve are filtered before vulnerability matching.
+func WrapTransitiveEnrichers(plugins []plugin.Plugin, filterAnnotator *Annotator) []plugin.Plugin {
+	if len(plugins) == 0 || filterAnnotator == nil {
+		return plugins
+	}
+
+	wrapped := make([]plugin.Plugin, len(plugins))
+	for i, p := range plugins {
+		en, ok := p.(enricher.Enricher)
+		if ok && strings.HasPrefix(en.Name(), transitiveEnricherPrefix) {
+			wrapped[i] = transitiveEnricher{Enricher: en, annotator: filterAnnotator}
+
+			continue
+		}
+		wrapped[i] = p
+	}
+
+	return wrapped
+}
+
+// DropUnresolved removes packages from inv that extractorPlugins was supposed to resolve and that
+// still have no version. With --all-packages they are preserved for the final output.
+func (a *Annotator) DropUnresolved(inv *inventory.Inventory, extractorPlugins []string) {
+	if a == nil || inv == nil || len(extractorPlugins) == 0 || len(inv.Packages) == 0 {
+		return
+	}
+
+	extractors := make(map[string]struct{}, len(extractorPlugins))
+	for _, name := range extractorPlugins {
+		if name != "" {
+			extractors[name] = struct{}{}
+		}
+	}
+	if len(extractors) == 0 {
+		return
+	}
+
+	kept := make([]*extractor.Package, 0, len(inv.Packages))
+	var dropped []*extractor.Package
+	for _, pkg := range inv.Packages {
+		if versionlessForExtractor(pkg, extractors) {
+			dropped = append(dropped, pkg)
+
+			continue
+		}
+		kept = append(kept, pkg)
+	}
+	if len(dropped) == 0 {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.showAllPackages {
+		a.filteredPackages = append(a.filteredPackages, dropped...)
+	}
+	inv.Packages = kept
+	cmdlogger.Infof("Filtered %d local/unscannable package/s from the scan.", len(dropped))
+}
+
+func versionlessForExtractor(pkg *extractor.Package, extractors map[string]struct{}) bool {
+	if pkg == nil || pkg.Version != "" || pkg.Name == "" {
+		return false
+	}
+	if pkg.SourceCode != nil && len(pkg.SourceCode.Commit) >= fullCommitLength {
+		return false
+	}
+
+	return pluginsOverlap(pkg.Plugins, extractors)
+}
+
+func pluginsOverlap(plugins []string, want map[string]struct{}) bool {
+	for _, name := range plugins {
+		if _, ok := want[name]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // FilteredPackages returns the list of packages filtered out that should be preserved.
